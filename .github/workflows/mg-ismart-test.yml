@@ -6,25 +6,176 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-node@v4
         with:
-          python-version: "3.12"
-      - run: pip install -q "git+https://github.com/SAIC-iSmart-API/saic-python-client-ng"
-      - name: Sahte hesapla giris dene (TR ve EU)
-        shell: python
+          node-version: "22"
+      - name: EVAsist MG istemcisi ile sahte hesap denemesi
         run: |
-          import asyncio
-          from saic_ismart_client_ng import SaicApi
-          from saic_ismart_client_ng.model import SaicApiConfiguration as C
-          async def dene(ad, cfg):
-              try:
-                  await SaicApi(cfg).login()
-                  print(f"SONUC {ad}: giris basarili (beklenmiyordu)")
-              except Exception as e:
-                  print(f"SONUC {ad}: {type(e).__name__}: {str(e)[:300]}")
-          async def main():
-              u, p = "evasist.test.yok@example.com", "YanlisSifre123"
-              await dene("TR", C.mg_tr(u, p))
-              await dene("EU", C.mg_eu(u, p))
-              await dene("TR-telefon", C.mg_tr("5550000000", p, username_is_email=False, phone_country_code="90"))
-          asyncio.run(main())
+          cat > saic.ts <<'SAICEOF'
+          // MG iSMART (SAIC) istemcisi — Türkiye sunucusu. Sadece okuma: giriş, araç listesi, aracı uyandırmayan önbellek durumu.
+          // Protokol açık kaynak saic-python-client-ng (MIT) kitaplığından uyarlandı.
+          import { createHash, createHmac, createCipheriv, createDecipheriv } from "node:crypto";
+          import { Buffer } from "node:buffer";
+          
+          export const MG_TR_BASE = "https://gateway-mg-tr.soimt.com/api.app/v1/";
+          const TENANT = "459771";
+          const REGION = "tr";
+          const APP_ID = "com.saicmotor.europecar";
+          
+          const md5 = (s: string) => createHash("md5").update(s, "utf8").digest("hex");
+          const sha1 = (s: string) => createHash("sha1").update(s, "utf8").digest("hex");
+          export const sha256 = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
+          
+          function aesEnc(text: string, keyHex: string, ivHex: string): string {
+            const c = createCipheriv("aes-128-cbc", Buffer.from(keyHex, "hex"), Buffer.from(ivHex, "hex"));
+            return Buffer.concat([c.update(text, "utf8"), c.final()]).toString("hex");
+          }
+          function aesDec(hex: string, keyHex: string, ivHex: string): string {
+            const d = createDecipheriv("aes-128-cbc", Buffer.from(keyHex, "hex"), Buffer.from(ivHex, "hex"));
+            return Buffer.concat([d.update(Buffer.from(hex, "hex")), d.final()]).toString("utf8");
+          }
+          // Python urlencode (quote_plus) ile aynı kodlama
+          function qp(s: string): string {
+            return encodeURIComponent(s).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase()).replace(/%20/g, "+");
+          }
+          export const form = (o: Record<string, string>) => Object.entries(o).map(([k, v]) => qp(k) + "=" + qp(v)).join("&");
+          
+          export class SaicError extends Error {
+            code: number;
+            constructor(message: string, code: number) { super(message); this.code = code; }
+          }
+          
+          /** İsteği SAIC biçiminde şifreler. Test için dışa açık. */
+          export function signRequest(path: string, body: string, contentType: string | null, token: string, ts: string) {
+            const ct = !contentType ? "application/json" : contentType.includes("x-www-form-urlencoded") ? "application/x-www-form-urlencoded" : "application/json";
+            const content = body.trim();
+            const key = md5(md5(path + TENANT + token + "app") + ts + "1" + ct);
+            const iv = md5(ts);
+            const enc = content ? aesEnc(content, key, iv) : "";
+            const hmacKey = md5(key + ts);
+            const ver = createHmac("sha256", hmacKey).update(path + TENANT + token + "app" + ts + "1" + ct + enc).digest("hex");
+            const headers: Record<string, string> = {
+              "User-Agent": "Europe/2.1.0 (iPad; iOS 18.5; Scale/2.00)",
+              "Content-Type": ct + ";charset=utf-8",
+              "Accept": "application/json",
+              "REGION": REGION,
+              "APP-SEND-DATE": ts,
+              "APP-CONTENT-ENCRYPTED": "1",
+              "tenant-id": TENANT,
+              "User-Type": "app",
+              "APP-LANGUAGE-TYPE": "en",
+              "APP-VERIFICATION-STRING": ver,
+              "ORIGINAL-CONTENT-TYPE": ct,
+            };
+            if (token) headers["blade-auth"] = token;
+            return { body: enc, headers };
+          }
+          
+          /** Cevabı çözer. Test için dışa açık. */
+          export function openResponse(text: string, sendDate: string | null, origCt: string | null): string {
+            const t = text.trim();
+            if (t && sendDate && origCt) {
+              try { return aesDec(t, md5(sendDate + "1" + origCt), md5(sendDate)); } catch { /* şifresiz olabilir */ }
+            }
+            return t;
+          }
+          
+          async function call(method: "GET" | "POST", pathAndQuery: string, opts: { form?: Record<string, string>; token?: string; extra?: Record<string, string> } = {}) {
+            const path = "/" + pathAndQuery.replace(/^\//, "");
+            const body = opts.form ? form(opts.form) : "";
+            const s = signRequest(path, body, opts.form ? "application/x-www-form-urlencoded" : null, opts.token ?? "", String(Date.now()));
+            const res = await fetch(MG_TR_BASE + path.slice(1), {
+              method,
+              headers: { ...s.headers, ...(opts.extra ?? {}) },
+              body: method === "POST" ? s.body : undefined,
+              signal: AbortSignal.timeout(15000),
+            });
+            const raw = openResponse(await res.text(), res.headers.get("APP-SEND-DATE"), res.headers.get("ORIGINAL-CONTENT-TYPE"));
+            let j: any;
+            try { j = JSON.parse(raw); } catch { throw new SaicError(`MG sunucusu beklenmeyen cevap verdi (HTTP ${res.status})`, res.status || 500); }
+            const code = Number(j?.code ?? -1);
+            if (res.status === 401 || res.status === 403 || code === 401 || code === 403) throw new SaicError("MG oturumu geçersiz", 401);
+            if (code !== 0) throw new SaicError(String(j?.message ?? "MG hatası"), code);
+            return j.data;
+          }
+          
+          export type MgLogin = { token: string; expiresAt: number };
+          
+          async function loginOnce(username: string, isEmail: boolean, sifre: string): Promise<MgLogin> {
+            const f: Record<string, string> = {
+              grant_type: "password",
+              username,
+              password: sha1(sifre),
+              scope: "all",
+              deviceId: "simulator*********************************************" + Math.floor(Date.now() / 1000) + "###" + APP_ID,
+              deviceType: "0",
+              language: "EN",
+            };
+            if (isEmail) f.loginType = "2"; else { f.loginType = "1"; f.countryCode = "90"; }
+            const d = await call("POST", "oauth/token", { form: f, extra: { "Authorization": "Basic c3dvcmQ6c3dvcmRfc2VjcmV0" } });
+            if (!d?.access_token) throw new SaicError("MG girişi başarısız", 1);
+            return { token: d.access_token, expiresAt: Date.now() + (Number(d.expires_in) || 3600) * 1000 };
+          }
+          
+          /** kullanici: e-posta ya da telefon (05xx…, 5xx…, +90 5xx… hepsi olur). */
+          export async function login(kullanici: string, sifre: string): Promise<MgLogin> {
+            const u = kullanici.trim();
+            if (u.includes("@")) return await loginOnce(u, true, sifre);
+            const n = u.replace(/\D/g, "").replace(/^90(?=5\d{9}$)/, "").replace(/^0(?=5\d{9}$)/, "");
+            try {
+              return await loginOnce(n, false, sifre);
+            } catch (e) {
+              // Hesap bulunamadıysa başında 0 ile bir kez daha dene
+              if (e instanceof SaicError && e.code === 1000036) return await loginOnce("0" + n, false, sifre);
+              throw e;
+            }
+          }
+          
+          export type MgVehicle = { vin: string; name: string; raw: any };
+          
+          export async function vehicles(token: string): Promise<MgVehicle[]> {
+            const d = await call("GET", "vehicle/list", { token });
+            return (d?.vinList ?? []).map((v: any) => ({ vin: v.vin, name: [v.brandName, v.modelName].filter(Boolean).join(" ") || v.vin, raw: v }));
+          }
+          
+          /** Aracı UYANDIRMAZ: SAIC'nin son bilinen durumunu okur. */
+          export async function cachedStatus(token: string, vin: string) {
+            return await call("GET", `vehicle/status/cache?vin=${sha256(vin)}&vehStatusReqType=2`, { token });
+          }
+          
+          const ok = (v: any) => typeof v === "number" && v !== -128 && v >= 0;
+          
+          /** Önbellek cevabını EVAsist kayıt biçimine çevirir (Köprü ile aynı alanlar). */
+          export function toRecord(d: any) {
+            const b = d?.basicVehicleStatus ?? {};
+            const p = d?.gpsPosition?.wayPoint?.position ?? {};
+            const lat = ok(p.latitude) && p.latitude !== 0 ? p.latitude / 1e6 : null;
+            const lon = ok(p.longitude) && p.longitude !== 0 ? p.longitude / 1e6 : null;
+            const soc = ok(b.extendedData1) && b.extendedData1 <= 100 ? b.extendedData1 : null;
+            const range = ok(b.fuelRangeElec) ? b.fuelRangeElec / 10 : null;
+            const odo = ok(b.mileage) ? b.mileage / 10 : null;
+            const tyre = (x: any) => (ok(x) && x > 0 ? Math.round(x * 4) / 100 : null); // bar
+            return {
+              utc: Number(d?.statusTime) || Math.floor(Date.now() / 1000),
+              soc,
+              range_km: range,
+              odometer_km: odo,
+              lat, lon,
+              speed: null, power: null,
+              outside_temp: ok(b.exteriorTemperature) ? b.exteriorTemperature : null,
+              locked: b.lockStatus === 1 ? true : b.lockStatus === 0 ? false : null,
+              tyre_bar: { fl: tyre(b.frontLeftTyrePressure), fr: tyre(b.frontRightTyrePressure), rl: tyre(b.rearLeftTyrePressure), rr: tyre(b.rearRightTyrePressure) },
+              battery_12v: ok(b.batteryVoltage) ? b.batteryVoltage / 10 : null,
+              source: "mg_ismart",
+              raw: d,
+            };
+          }
+          SAICEOF
+          cat > t.mts <<'TEOF'
+          import { login, SaicError } from "./saic.ts";
+          for (const u of ["evasist.test.yok@example.com", "05550000000"]) {
+            try { await login(u, "YanlisSifre123"); console.log("SONUC", u, "giris basarili?"); }
+            catch (e) { console.log("SONUC", u, e instanceof SaicError ? e.code : "", String(e.message).slice(0, 200)); }
+          }
+          TEOF
+          node --experimental-strip-types t.mts
