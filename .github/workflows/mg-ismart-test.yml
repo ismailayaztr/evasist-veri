@@ -1,0 +1,30 @@
+name: MG iSMART baglanti testi
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q "git+https://github.com/SAIC-iSmart-API/saic-python-client-ng"
+      - name: Sahte hesapla giris dene (TR ve EU)
+        shell: python
+        run: |
+          import asyncio
+          from saic_ismart_client_ng import SaicApi
+          from saic_ismart_client_ng.model import SaicApiConfiguration as C
+          async def dene(ad, cfg):
+              try:
+                  await SaicApi(cfg).login()
+                  print(f"SONUC {ad}: giris basarili (beklenmiyordu)")
+              except Exception as e:
+                  print(f"SONUC {ad}: {type(e).__name__}: {str(e)[:300]}")
+          async def main():
+              u, p = "evasist.test.yok@example.com", "YanlisSifre123"
+              await dene("TR", C.mg_tr(u, p))
+              await dene("EU", C.mg_eu(u, p))
+              await dene("TR-telefon", C.mg_tr("5550000000", p, username_is_email=False, phone_country_code="90"))
+          asyncio.run(main())
